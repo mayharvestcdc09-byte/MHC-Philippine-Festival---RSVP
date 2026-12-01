@@ -410,9 +410,16 @@
       <div class="header-actions">
         <a href="/" class="btn gold">🏠 View Invitation</a>
         <a href="/scanner" class="btn blue">📷 Registration Scanner</a>
-        <a href="/api/export" class="btn">📥 Export Masterlist (CSV)</a>
+        <a href="/api/export" class="btn">📥 Export CSV</a>
+        <button class="btn" style="background:#0f766e; box-shadow:0 3px 0 #115e59;" onclick="downloadJsonBackup()">💾 Backup JSON</button>
       </div>
     </header>
+
+    <!-- Temporary Storage Warning Alert (only shown if DATABASE_URL is missing on Render) -->
+    <div id="tempStorageAlert" style="display:none; background:#fef2f2; border:2px solid #dc2626; color:#991b1b; border-radius:14px; padding:14px 18px; margin-bottom:18px; font-size:13.5px; line-height:1.5;">
+      <strong>🚨 BABALA — Temporary Storage Mode lang ang aktibo ngayon!</strong><br>
+      Kapag nag-restart o natulog ang Render Free server, <strong>mabubura ang mga bagong RSVP</strong> hangga't hindi nakalagay ang <code>DATABASE_URL</code> (Neon PostgreSQL) sa <strong>Render Dashboard &rarr; Environment Variables</strong>.
+    </div>
 
     <!-- Top KPI Grid -->
     <div class="kpi-grid">
@@ -518,12 +525,42 @@
         </table>
       </div>
     </div>
+
+    <!-- Trash / Soft-Deleted Recovery Card -->
+    <div class="card" id="trashCard" style="border-color:#d97706;">
+      <div class="card-head">
+        <div>
+          <h2>🗑️ Trash / Binurang Talaan (<span id="trashCountBadge">0</span>)</h2>
+          <p style="font-size:12.5px; color:var(--sub); margin-top:2px;">Protektado ang mga nag-register — kapag binura sa itaas, dito muna mapupunta para maibalik (Restore) kung sakaling napindot lang.</p>
+        </div>
+        <button class="btn sm gold" onclick="toggleTrashView()" id="btnToggleTrash">👁️ Ipakita ang Trash</button>
+      </div>
+      <div id="trashWrap" style="display:none;">
+        <div class="table-responsive">
+          <table>
+            <thead>
+              <tr>
+                <th>Ticket Code</th>
+                <th>Pangalan</th>
+                <th>Status / Seats</th>
+                <th>Petsa ng Pagbura</th>
+                <th>Aksyon</th>
+              </tr>
+            </thead>
+            <tbody id="trashBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
   </div>
 
 </div>
 
 <script>
 let allGuests = [];
+let trashedGuests = [];
+let verifiedAdminPin = '';
+let trashVisible = false;
 let defaultCapacity = parseInt(localStorage.getItem('mhc_fest_capacity') || '10', 10);
 let customTables = JSON.parse(localStorage.getItem('mhc_fest_custom_tables') || '[]');
 let activeMapFilter = 'all';
@@ -544,6 +581,7 @@ async function unlock() {
     });
     const data = await res.json();
     if (data.valid) {
+      verifiedAdminPin = pin;
       document.getElementById('gateModal').style.display = 'none';
       document.getElementById('dashContent').style.display = 'block';
       loadData();
@@ -570,20 +608,24 @@ async function loadData() {
       document.getElementById('countBadge').textContent = allGuests.length;
 
       const sb = document.getElementById('storageBadge');
+      const tempAlert = document.getElementById('tempStorageAlert');
       if (sb && data.storage) {
         if (data.storage.persistent) {
           sb.style.background = '#dcfce7';
           sb.style.color = '#166534';
-          sb.textContent = '☁️ Neon Cloud Database Active (Permanent Storage)';
+          sb.textContent = '☁️ Neon Cloud Database Active (Permanent + Trash Protection)';
+          if (tempAlert) tempAlert.style.display = 'none';
         } else {
           sb.style.background = '#fef3c7';
           sb.style.color = '#92400e';
           sb.textContent = '⚠️ Temporary File Mode — Ilagay ang DATABASE_URL (Neon) sa Render';
+          if (tempAlert) tempAlert.style.display = 'block';
         }
       }
       
       renderSeatingMap();
       renderTable();
+      loadTrashData();
     }
   } catch(e) {
     console.error('Failed to load guest data', e);
@@ -932,10 +974,103 @@ async function toggleCheckin(id, checkedIn) {
   loadData();
 }
 
+async function loadTrashData() {
+  if (!verifiedAdminPin) return;
+  try {
+    const res = await fetch('/api/guests/trash', {
+      headers: { 'X-Admin-Pin': verifiedAdminPin }
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    trashedGuests = data.guests || [];
+    const badge = document.getElementById('trashCountBadge');
+    if (badge) badge.textContent = trashedGuests.length;
+    renderTrashTable();
+  } catch (e) {
+    console.error('Failed to load trash data', e);
+  }
+}
+
+function toggleTrashView() {
+  trashVisible = !trashVisible;
+  const wrap = document.getElementById('trashWrap');
+  const btn = document.getElementById('btnToggleTrash');
+  if (wrap) wrap.style.display = trashVisible ? 'block' : 'none';
+  if (btn) btn.textContent = trashVisible ? '🙈 Itago ang Trash' : '👁️ Ipakita ang Trash';
+}
+
+function renderTrashTable() {
+  const tbody = document.getElementById('trashBody');
+  if (!tbody) return;
+  if (!trashedGuests.length) {
+    tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; padding:20px; color:var(--sub)">Walang laman ang Trash.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = trashedGuests.map(g => `
+    <tr>
+      <td><strong style="font-family:monospace; color:var(--sub)">${escapeHtml(g.ticketCode)}</strong></td>
+      <td><strong>${escapeHtml(g.name)}</strong><br><small style="color:var(--sub)">${escapeHtml(g.guestList || '')}</small></td>
+      <td>${g.status === 'Attending' ? 'Dadalo' : 'Hindi'} &bull; ${g.seats} seat(s)</td>
+      <td><small>${g.deletedAt ? new Date(g.deletedAt).toLocaleString('en-PH') : '—'}</small></td>
+      <td style="display:flex; gap:6px; flex-wrap:wrap;">
+        <button class="btn sm" style="background:#15803d; box-shadow:none;" onclick="restoreGuest('${g.id}')">♻️ Ibalik</button>
+        <button class="btn sm" style="background:#7f1d1d; box-shadow:none;" onclick="permanentDeleteGuest('${g.id}')">🗑️ Burahin Nang Tuluyan</button>
+      </td>
+    </tr>
+  `).join('');
+}
+
 async function deleteGuest(id) {
-  if (!confirm('Alisin ang bisitang ito sa talaan?')) return;
-  await fetch(`/api/guests/${id}`, { method: 'DELETE' });
+  if (!confirm('Ilipat sa Trash ang bisitang ito?\n\n(Hindi ito mawawala nang tuluyan — puwede mo pa itong i-Restore sa Trash section sa ibaba.)')) return;
+  const res = await fetch(`/api/guests/${id}`, {
+    method: 'DELETE',
+    headers: { 'X-Admin-Pin': verifiedAdminPin }
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    alert(err.error || 'Hindi nabura ang bisita. Pakisuri ang Admin PIN.');
+    return;
+  }
   loadData();
+}
+
+async function restoreGuest(id) {
+  const res = await fetch(`/api/guests/${id}/restore`, {
+    method: 'POST',
+    headers: { 'X-Admin-Pin': verifiedAdminPin }
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    alert(err.error || 'Hindi naibalik ang bisita.');
+    return;
+  }
+  loadData();
+}
+
+async function permanentDeleteGuest(id) {
+  const target = trashedGuests.find(g => g.id === id);
+  const name = target ? target.name : id;
+  if (!confirm(`⚠️ SIGURADO KA BA?\n\nTuluyang buburahin si "${name}" sa Neon database at HINDI na ito maibabalik.`)) return;
+  const check = prompt('I-type ang DELETE para kumpirmahin ang tuluyang pagbura:');
+  if (String(check || '').trim().toUpperCase() !== 'DELETE') {
+    alert('Kinansela ang tuluyang pagbura.');
+    return;
+  }
+  const res = await fetch(`/api/guests/${id}?permanent=true`, {
+    method: 'DELETE',
+    headers: { 'X-Admin-Pin': verifiedAdminPin }
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    alert(err.error || 'Hindi tuluyang nabura ang bisita.');
+    return;
+  }
+  loadData();
+}
+
+function downloadJsonBackup() {
+  if (!verifiedAdminPin) return;
+  window.location.href = `/api/backup?pin=${encodeURIComponent(verifiedAdminPin)}`;
 }
 
 function escapeHtml(v) {

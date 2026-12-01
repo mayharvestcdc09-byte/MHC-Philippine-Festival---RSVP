@@ -30,10 +30,18 @@ function sendJson(res, statusCode, data) {
     'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Admin-Pin',
     'Cache-Control': 'no-cache, no-store, must-revalidate'
   });
   res.end(JSON.stringify(data));
+}
+
+function isAuthorizedAdmin(req, parsedUrl) {
+  const event = db.getEventConfig();
+  const validPin = String(event.adminPin || '2026').trim();
+  const headerPin = String(req.headers['x-admin-pin'] || '').trim();
+  const queryPin = String((parsedUrl && parsedUrl.query && parsedUrl.query.pin) || '').trim();
+  return headerPin === validPin || queryPin === validPin;
 }
 
 function parseBody(req) {
@@ -73,7 +81,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization'
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Admin-Pin'
     });
     return res.end();
   }
@@ -283,20 +291,99 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // API: Delete Guest
+  // API: Get Trash / Soft-Deleted Guests (Admin PIN protected)
+  if (pathname === '/api/guests/trash' && req.method === 'GET') {
+    if (!isAuthorizedAdmin(req, parsedUrl)) {
+      return sendJson(res, 401, { success: false, error: 'Kailangan ng valid Admin PIN.' });
+    }
+    try {
+      const deletedGuests = await db.getAllGuests({ onlyDeleted: true });
+      return sendJson(res, 200, {
+        success: true,
+        count: deletedGuests.length,
+        guests: deletedGuests
+      });
+    } catch (e) {
+      console.error('[MHC Festival] Trash Load Error:', e.message);
+      return sendJson(res, 500, { success: false, error: e.message });
+    }
+  }
+
+  // API: Restore Soft-Deleted Guest from Trash (Admin PIN protected)
+  if (pathname.startsWith('/api/guests/') && pathname.endsWith('/restore') && req.method === 'POST') {
+    if (!isAuthorizedAdmin(req, parsedUrl)) {
+      return sendJson(res, 401, { success: false, error: 'Kailangan ng valid Admin PIN para mag-restore.' });
+    }
+    try {
+      const rawId = pathname.slice('/api/guests/'.length, -'/restore'.length);
+      const id = decodeURIComponent(rawId);
+      const restored = await db.restoreGuest(id);
+
+      if (!restored) {
+        return sendJson(res, 404, { success: false, error: 'Hindi natagpuan ang bisita sa Trash.' });
+      }
+
+      return sendJson(res, 200, { success: true, guest: restored });
+    } catch (e) {
+      console.error('[MHC Festival] Restore Error:', e.message);
+      return sendJson(res, 500, { success: false, error: e.message });
+    }
+  }
+
+  // API: Delete Guest (Admin PIN protected; soft-delete by default, permanent only if ?permanent=true)
   if (pathname.startsWith('/api/guests/') && req.method === 'DELETE') {
+    if (!isAuthorizedAdmin(req, parsedUrl)) {
+      return sendJson(res, 401, { success: false, error: 'Kailangan ng valid Admin PIN para magbura ng bisita.' });
+    }
     try {
       const id = decodeURIComponent(pathname.replace('/api/guests/', ''));
-      const deleted = await db.deleteGuest(id);
+      const permanent = String(parsedUrl.query.permanent || '').toLowerCase() === 'true';
+      const result = await db.deleteGuest(id, { permanent });
 
-      if (!deleted) {
+      if (!result || !result.deleted) {
         return sendJson(res, 404, { error: 'Hindi natagpuan ang bisita.' });
       }
 
-      return sendJson(res, 200, { success: true });
+      return sendJson(res, 200, {
+        success: true,
+        permanent: result.permanent,
+        message: result.permanent
+          ? 'Tuluyang binura ang talaan.'
+          : 'Inilipat sa Trash (maaari pang i-restore).'
+      });
     } catch (e) {
       console.error('[MHC Festival] Delete Error:', e.message);
       return sendJson(res, 500, { error: e.message });
+    }
+  }
+
+  // API: Full JSON Backup Snapshot (Admin PIN protected)
+  if (pathname === '/api/backup' && req.method === 'GET') {
+    if (!isAuthorizedAdmin(req, parsedUrl)) {
+      return sendJson(res, 401, { success: false, error: 'Kailangan ng valid Admin PIN para mag-download ng backup.' });
+    }
+    try {
+      const activeGuests = await db.getAllGuests();
+      const deletedGuests = await db.getAllGuests({ onlyDeleted: true });
+      const payload = {
+        exportedAt: new Date().toISOString(),
+        storage: db.getStorageStatus(),
+        event: { ...db.getEventConfig(), adminPin: undefined },
+        activeCount: activeGuests.length,
+        deletedCount: deletedGuests.length,
+        activeGuests,
+        deletedGuests
+      };
+      const stamp = new Date().toISOString().slice(0, 10);
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Disposition': `attachment; filename="MHC_RSVP_Backup_${stamp}.json"`,
+        'Cache-Control': 'no-cache, no-store, must-revalidate'
+      });
+      return res.end(JSON.stringify(payload, null, 2));
+    } catch (e) {
+      console.error('[MHC Festival] Backup Error:', e.message);
+      return sendJson(res, 500, { success: false, error: 'Hindi makagawa ng JSON backup.' });
     }
   }
 

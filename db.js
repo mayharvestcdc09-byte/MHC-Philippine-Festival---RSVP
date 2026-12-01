@@ -20,6 +20,7 @@ const DEFAULT_EVENT = {
 let pool = null;
 let storageMode = 'json-fallback';
 let initError = null;
+let initPromise = null;
 
 function ensureDataDir() {
   if (!fs.existsSync(DATA_DIR)) {
@@ -32,6 +33,21 @@ function getEventConfig() {
     ...DEFAULT_EVENT,
     adminPin: process.env.ADMIN_PIN || DEFAULT_EVENT.adminPin
   };
+}
+
+function normalizeConnectionString(rawUrl) {
+  let clean = String(rawUrl || '').trim();
+  if (/^psql\s+/i.test(clean)) {
+    clean = clean.replace(/^psql\s+/i, '').trim();
+  }
+  if ((clean.startsWith('"') && clean.endsWith('"')) || (clean.startsWith("'") && clean.endsWith("'"))) {
+    clean = clean.slice(1, -1).trim();
+  }
+  return clean;
+}
+
+function getConfiguredConnectionString() {
+  return normalizeConnectionString(process.env.DATABASE_URL || process.env.NEON_DATABASE_URL || '');
 }
 
 function loadJsonFallback() {
@@ -49,7 +65,11 @@ function loadJsonFallback() {
     const raw = fs.readFileSync(DATA_FILE, 'utf8');
     const parsed = JSON.parse(raw);
     return {
-      event: { ...getEventConfig(), ...(parsed.event || {}), adminPin: process.env.ADMIN_PIN || (parsed.event && parsed.event.adminPin) || '2026' },
+      event: {
+        ...getEventConfig(),
+        ...(parsed.event || {}),
+        adminPin: process.env.ADMIN_PIN || (parsed.event && parsed.event.adminPin) || '2026'
+      },
       guests: Array.isArray(parsed.guests) ? parsed.guests : [],
       lastUpdated: parsed.lastUpdated || new Date().toISOString()
     };
@@ -85,50 +105,32 @@ function rowToGuest(row) {
     tableNumber: row.table_number || '',
     checkedIn: Boolean(row.checked_in),
     checkedInAt: row.checked_in_at ? new Date(row.checked_in_at).toISOString() : null,
-    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString()
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+    deletedAt: row.deleted_at ? new Date(row.deleted_at).toISOString() : null
   };
 }
 
-function normalizeConnectionString(rawUrl) {
-  let clean = String(rawUrl || '').trim();
-  // Strip accidental `psql ` prefix if copied from Neon's psql snippet
-  if (/^psql\s+/i.test(clean)) {
-    clean = clean.replace(/^psql\s+/i, '').trim();
-  }
-  // Remove surrounding quotes if user accidentally pasted them into Render env var
-  if ((clean.startsWith('"') && clean.endsWith('"')) || (clean.startsWith("'") && clean.endsWith("'"))) {
-    clean = clean.slice(1, -1).trim();
-  }
-  return clean;
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function initDb() {
-  const rawUrl = process.env.DATABASE_URL || process.env.NEON_DATABASE_URL || '';
-  const connectionString = normalizeConnectionString(rawUrl);
+async function connectPostgresOnce(connectionString) {
+  const isLocal = /localhost|127\.0\.0\.1/i.test(connectionString);
+  const nextPool = new Pool({
+    connectionString,
+    ssl: isLocal ? false : { rejectUnauthorized: false },
+    max: 5,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 20000
+  });
 
-  if (!connectionString) {
-    storageMode = 'json-fallback';
-    console.warn('[MHC Festival DB] ⚠️ DATABASE_URL is not set. Running in temporary local JSON mode.');
-    console.warn('[MHC Festival DB] Set DATABASE_URL (Neon PostgreSQL) in Render Environment Variables to persist registrations.');
-    return { mode: storageMode, persistent: false };
-  }
+  // Prevent unhandled pool errors (e.g. Neon idle scale-to-zero disconnects) from crashing the server
+  nextPool.on('error', (err) => {
+    console.error('[MHC Festival DB] Unexpected idle PostgreSQL client error:', err.message);
+  });
 
   try {
-    const isLocal = /localhost|127\.0\.0\.1/i.test(connectionString);
-    pool = new Pool({
-      connectionString,
-      ssl: isLocal ? false : { rejectUnauthorized: false },
-      max: 5,
-      idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 15000
-    });
-
-    // Prevent unhandled pool errors (e.g. Neon idle scale-to-zero disconnects) from crashing the server
-    pool.on('error', (err) => {
-      console.error('[MHC Festival DB] Unexpected idle PostgreSQL client error:', err.message);
-    });
-
-    await pool.query(`
+    await nextPool.query(`
       CREATE TABLE IF NOT EXISTS rsvp_guests (
         id TEXT PRIMARY KEY,
         ticket_code TEXT UNIQUE NOT NULL,
@@ -142,31 +144,43 @@ async function initDb() {
         table_number TEXT NOT NULL DEFAULT '',
         checked_in BOOLEAN NOT NULL DEFAULT FALSE,
         checked_in_at TIMESTAMPTZ NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        deleted_at TIMESTAMPTZ NULL
       );
     `);
 
-    await pool.query(`
+    // Backward-compatible schema upgrade: add soft-delete column if table already existed
+    await nextPool.query(`
+      ALTER TABLE rsvp_guests
+      ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ NULL;
+    `);
+
+    await nextPool.query(`
       CREATE INDEX IF NOT EXISTS idx_rsvp_guests_created_at
       ON rsvp_guests (created_at DESC);
     `);
 
-    await pool.query(`
+    await nextPool.query(`
       CREATE INDEX IF NOT EXISTS idx_rsvp_guests_ticket_code_upper
       ON rsvp_guests (UPPER(ticket_code));
     `);
 
+    await nextPool.query(`
+      CREATE INDEX IF NOT EXISTS idx_rsvp_guests_deleted_at
+      ON rsvp_guests (deleted_at);
+    `);
+
     // Auto-migrate any existing guests from local JSON if the DB table is currently empty
-    const countRes = await pool.query('SELECT COUNT(*)::int AS total FROM rsvp_guests');
+    const countRes = await nextPool.query('SELECT COUNT(*)::int AS total FROM rsvp_guests');
     if (countRes.rows[0] && countRes.rows[0].total === 0 && fs.existsSync(DATA_FILE)) {
       const local = loadJsonFallback();
       if (local.guests.length > 0) {
         console.log(`[MHC Festival DB] Migrating ${local.guests.length} existing guests from local JSON to PostgreSQL...`);
         for (const g of local.guests) {
-          await pool.query(
+          await nextPool.query(
             `INSERT INTO rsvp_guests
-              (id, ticket_code, name, guest_list, department, contact, status, seats, wishes, table_number, checked_in, checked_in_at, created_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+              (id, ticket_code, name, guest_list, department, contact, status, seats, wishes, table_number, checked_in, checked_in_at, created_at, deleted_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
              ON CONFLICT (id) DO NOTHING`,
             [
               g.id,
@@ -181,53 +195,130 @@ async function initDb() {
               g.tableNumber || '',
               Boolean(g.checkedIn),
               g.checkedInAt || null,
-              g.createdAt || new Date().toISOString()
+              g.createdAt || new Date().toISOString(),
+              g.deletedAt || null
             ]
           );
         }
       }
     }
 
+    if (pool && pool !== nextPool) {
+      try { await pool.end(); } catch (_) {}
+    }
+    pool = nextPool;
     storageMode = 'postgres';
     initError = null;
-    console.log('[MHC Festival DB] ✅ Connected to Neon PostgreSQL (persistent cloud storage active).');
+    console.log('[MHC Festival DB] ✅ Connected to Neon PostgreSQL (persistent cloud storage + soft-delete protection active).');
     return { mode: storageMode, persistent: true };
   } catch (err) {
-    initError = err.message;
-    storageMode = 'json-fallback';
-    console.error('[MHC Festival DB] ❌ Failed to connect to PostgreSQL:', err.message);
-    console.warn('[MHC Festival DB] Falling back to local JSON mode until DATABASE_URL is reachable.');
-    if (pool) {
-      try { await pool.end(); } catch (_) {}
-      pool = null;
-    }
-    return { mode: storageMode, persistent: false, error: err.message };
+    try { await nextPool.end(); } catch (_) {}
+    throw err;
   }
 }
 
+async function initDb(maxAttempts = 4) {
+  const connectionString = getConfiguredConnectionString();
+
+  if (!connectionString) {
+    storageMode = 'json-fallback';
+    initError = 'DATABASE_URL is not configured';
+    console.warn('[MHC Festival DB] ⚠️ DATABASE_URL is not set. Running in temporary local JSON mode.');
+    console.warn('[MHC Festival DB] Set DATABASE_URL (Neon PostgreSQL) in Render Environment Variables to persist registrations.');
+    return { mode: storageMode, persistent: false };
+  }
+
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await connectPostgresOnce(connectionString);
+    } catch (err) {
+      lastErr = err;
+      initError = err.message;
+      console.error(`[MHC Festival DB] ❌ PostgreSQL connect attempt ${attempt}/${maxAttempts} failed:`, err.message);
+      if (attempt < maxAttempts) {
+        const delayMs = attempt * 2000;
+        console.log(`[MHC Festival DB] Retrying Neon connection in ${delayMs}ms...`);
+        await sleep(delayMs);
+      }
+    }
+  }
+
+  storageMode = 'json-fallback';
+  console.warn('[MHC Festival DB] Could not reach Neon PostgreSQL after retries. Will auto-retry on next request.');
+  return { mode: storageMode, persistent: false, error: lastErr ? lastErr.message : 'Unknown error' };
+}
+
+/**
+ * Ensures PostgreSQL is connected before any query when DATABASE_URL is configured.
+ * Prevents getting permanently stuck in temporary json-fallback after a cold-start hiccup.
+ */
+async function ensurePersistentConnection() {
+  if (storageMode === 'postgres' && pool) {
+    return true;
+  }
+
+  const connectionString = getConfiguredConnectionString();
+  if (!connectionString) {
+    return false;
+  }
+
+  if (!initPromise) {
+    initPromise = initDb(2).finally(() => {
+      initPromise = null;
+    });
+  }
+  const result = await initPromise;
+  if (!result.persistent) {
+    throw new Error('Hindi makakonekta sa Neon Cloud Database ngayon. Pakisubukan muli pagkalipas ng ilang segundo.');
+  }
+  return true;
+}
+
 function getStorageStatus() {
+  const hasUrl = Boolean(getConfiguredConnectionString());
   return {
     mode: storageMode,
     persistent: storageMode === 'postgres',
+    databaseUrlConfigured: hasUrl,
+    softDeleteEnabled: true,
     provider: storageMode === 'postgres' ? 'Neon PostgreSQL' : 'Local JSON (Temporary)',
     error: initError
   };
 }
 
-async function getAllGuests() {
+async function getAllGuests(options = {}) {
+  const includeDeleted = Boolean(options.includeDeleted);
+  const onlyDeleted = Boolean(options.onlyDeleted);
+
+  await ensurePersistentConnection();
+
   if (storageMode === 'postgres' && pool) {
-    const res = await pool.query('SELECT * FROM rsvp_guests ORDER BY created_at DESC');
+    let whereClause = 'WHERE deleted_at IS NULL';
+    if (onlyDeleted) {
+      whereClause = 'WHERE deleted_at IS NOT NULL';
+    } else if (includeDeleted) {
+      whereClause = '';
+    }
+    const orderCol = onlyDeleted ? 'deleted_at DESC' : 'created_at DESC';
+    const res = await pool.query(`SELECT * FROM rsvp_guests ${whereClause} ORDER BY ${orderCol}`);
     return res.rows.map(rowToGuest);
   }
-  return loadJsonFallback().guests;
+
+  const all = loadJsonFallback().guests;
+  if (onlyDeleted) return all.filter((g) => Boolean(g.deletedAt));
+  if (includeDeleted) return all;
+  return all.filter((g) => !g.deletedAt);
 }
 
 async function createGuest(guest) {
+  await ensurePersistentConnection();
+
   if (storageMode === 'postgres' && pool) {
     const res = await pool.query(
       `INSERT INTO rsvp_guests
-        (id, ticket_code, name, guest_list, department, contact, status, seats, wishes, table_number, checked_in, checked_in_at, created_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+        (id, ticket_code, name, guest_list, department, contact, status, seats, wishes, table_number, checked_in, checked_in_at, created_at, deleted_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NULL)
        RETURNING *`,
       [
         guest.id,
@@ -249,18 +340,21 @@ async function createGuest(guest) {
   }
 
   const data = loadJsonFallback();
-  data.guests.unshift(guest);
+  const saved = { ...guest, deletedAt: null };
+  data.guests.unshift(saved);
   saveJsonFallback(data);
-  return guest;
+  return saved;
 }
 
 async function findGuestByQuery(query) {
   const upper = String(query || '').trim().toUpperCase();
   if (!upper) return null;
 
+  await ensurePersistentConnection();
+
   if (storageMode === 'postgres' && pool) {
     const res = await pool.query(
-      'SELECT * FROM rsvp_guests WHERE UPPER(ticket_code) = $1 OR UPPER(id) = $1 LIMIT 1',
+      'SELECT * FROM rsvp_guests WHERE deleted_at IS NULL AND (UPPER(ticket_code) = $1 OR UPPER(id) = $1) LIMIT 1',
       [upper]
     );
     return res.rows[0] ? rowToGuest(res.rows[0]) : null;
@@ -269,8 +363,10 @@ async function findGuestByQuery(query) {
   const data = loadJsonFallback();
   return data.guests.find(
     (g) =>
-      (g.ticketCode && g.ticketCode.toUpperCase() === upper) ||
-      (g.id && g.id.toUpperCase() === upper)
+      !g.deletedAt && (
+        (g.ticketCode && g.ticketCode.toUpperCase() === upper) ||
+        (g.id && g.id.toUpperCase() === upper)
+      )
   ) || null;
 }
 
@@ -287,6 +383,8 @@ async function updateGuest(id, updates) {
     checkedIn: 'checked_in',
     checkedInAt: 'checked_in_at'
   };
+
+  await ensurePersistentConnection();
 
   if (storageMode === 'postgres' && pool) {
     const setClauses = [];
@@ -306,20 +404,20 @@ async function updateGuest(id, updates) {
     }
 
     if (setClauses.length === 0) {
-      const existing = await pool.query('SELECT * FROM rsvp_guests WHERE id = $1 LIMIT 1', [id]);
+      const existing = await pool.query('SELECT * FROM rsvp_guests WHERE id = $1 AND deleted_at IS NULL LIMIT 1', [id]);
       return existing.rows[0] ? rowToGuest(existing.rows[0]) : null;
     }
 
     values.push(id);
     const res = await pool.query(
-      `UPDATE rsvp_guests SET ${setClauses.join(', ')} WHERE id = $${idx} RETURNING *`,
+      `UPDATE rsvp_guests SET ${setClauses.join(', ')} WHERE id = $${idx} AND deleted_at IS NULL RETURNING *`,
       values
     );
     return res.rows[0] ? rowToGuest(res.rows[0]) : null;
   }
 
   const data = loadJsonFallback();
-  const guestIdx = data.guests.findIndex((g) => g.id === id);
+  const guestIdx = data.guests.findIndex((g) => g.id === id && !g.deletedAt);
   if (guestIdx === -1) return null;
 
   const filtered = {};
@@ -333,18 +431,61 @@ async function updateGuest(id, updates) {
   return data.guests[guestIdx];
 }
 
-async function deleteGuest(id) {
+/**
+ * Soft-deletes a guest by default (moves to Trash so it can be restored).
+ * Permanent deletion only occurs when options.permanent === true.
+ */
+async function deleteGuest(id, options = {}) {
+  const permanent = Boolean(options.permanent);
+  await ensurePersistentConnection();
+
   if (storageMode === 'postgres' && pool) {
-    const res = await pool.query('DELETE FROM rsvp_guests WHERE id = $1 RETURNING id', [id]);
-    return res.rowCount > 0;
+    if (permanent) {
+      const res = await pool.query('DELETE FROM rsvp_guests WHERE id = $1 RETURNING id', [id]);
+      return { deleted: res.rowCount > 0, permanent: true };
+    }
+    const res = await pool.query(
+      'UPDATE rsvp_guests SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL RETURNING *',
+      [id]
+    );
+    return { deleted: res.rowCount > 0, permanent: false, guest: res.rows[0] ? rowToGuest(res.rows[0]) : null };
   }
 
   const data = loadJsonFallback();
-  const initialLen = data.guests.length;
-  data.guests = data.guests.filter((g) => g.id !== id);
-  if (data.guests.length === initialLen) return false;
+  const idx = data.guests.findIndex((g) => g.id === id);
+  if (idx === -1) return { deleted: false, permanent };
+
+  if (permanent) {
+    data.guests.splice(idx, 1);
+    saveJsonFallback(data);
+    return { deleted: true, permanent: true };
+  }
+
+  if (data.guests[idx].deletedAt) {
+    return { deleted: false, permanent: false };
+  }
+  data.guests[idx].deletedAt = new Date().toISOString();
   saveJsonFallback(data);
-  return true;
+  return { deleted: true, permanent: false, guest: data.guests[idx] };
+}
+
+async function restoreGuest(id) {
+  await ensurePersistentConnection();
+
+  if (storageMode === 'postgres' && pool) {
+    const res = await pool.query(
+      'UPDATE rsvp_guests SET deleted_at = NULL WHERE id = $1 AND deleted_at IS NOT NULL RETURNING *',
+      [id]
+    );
+    return res.rows[0] ? rowToGuest(res.rows[0]) : null;
+  }
+
+  const data = loadJsonFallback();
+  const idx = data.guests.findIndex((g) => g.id === id && Boolean(g.deletedAt));
+  if (idx === -1) return null;
+  data.guests[idx].deletedAt = null;
+  saveJsonFallback(data);
+  return data.guests[idx];
 }
 
 async function closeDb() {
@@ -363,5 +504,6 @@ module.exports = {
   createGuest,
   findGuestByQuery,
   updateGuest,
-  deleteGuest
+  deleteGuest,
+  restoreGuest
 };
