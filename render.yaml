@@ -3,10 +3,12 @@ services:
     name: mhc-philippine-festival-rsvp
     runtime: node
     plan: free
-    buildCommand: ""
+    buildCommand: npm install
     startCommand: node server.js
     envVars:
       - key: PORT
         value: 10000
       - key: ADMIN_PIN
         value: 2026
+      - key: DATABASE_URL
+        sync: false

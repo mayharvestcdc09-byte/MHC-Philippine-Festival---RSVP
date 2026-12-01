@@ -405,6 +405,7 @@
       <div class="brand">
         <h1>May Harvest Corporation Christmas Party 2026</h1>
         <p>Pistang Pasko: Hiyas ng Lahing Pilipino &bull; Organizer Master Manifest &amp; Seating</p>
+        <div id="storageBadge" style="display:inline-block; margin-top:6px; padding:3px 10px; border-radius:999px; font-size:11.5px; font-weight:700; background:rgba(255,255,255,0.16); color:#fff;">⏳ Sinusuri ang database...</div>
       </div>
       <div class="header-actions">
         <a href="/" class="btn gold">🏠 View Invitation</a>
@@ -567,6 +568,19 @@ async function loadData() {
       document.getElementById('kChecked').textContent = s.checkedInSeats;
       document.getElementById('kDeclined').textContent = s.declinedCount;
       document.getElementById('countBadge').textContent = allGuests.length;
+
+      const sb = document.getElementById('storageBadge');
+      if (sb && data.storage) {
+        if (data.storage.persistent) {
+          sb.style.background = '#dcfce7';
+          sb.style.color = '#166534';
+          sb.textContent = '☁️ Neon Cloud Database Active (Permanent Storage)';
+        } else {
+          sb.style.background = '#fef3c7';
+          sb.style.color = '#92400e';
+          sb.textContent = '⚠️ Temporary File Mode — Ilagay ang DATABASE_URL (Neon) sa Render';
+        }
+      }
       
       renderSeatingMap();
       renderTable();
