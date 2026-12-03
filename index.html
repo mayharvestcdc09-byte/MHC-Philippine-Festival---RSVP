@@ -474,6 +474,8 @@ body {
 <label class="l" for="gc" style="margin-top:0">Bilang ng dadalo?</label>
 <select id="gc"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option></select>
 <div id="guests"></div>
+<label class="l" for="company">Kumpanya / Company</label>
+<input id="company" type="text" placeholder="hal. May Harvest Corporation, SMFI, atbp.">
 <label class="l">Makakarating po kayo sa pagdiriwang?</label>
 <div class="tog"><button type="button" id="yes" class="on">Dadalo ako! 🎉</button><button type="button" id="no" class="no">Hindi ako makakadalo</button></div>
 <label class="l" for="msg">Mensahe (optional)</label>
@@ -518,9 +520,12 @@ function renderGuests(){
 }
 $('gc').onchange=renderGuests;renderGuests();
 $('send').onclick=async function(){
+ var esc=function(v){return String(v||'').replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})};
  var gn0=document.querySelector('.gn'),name=gn0?gn0.value.trim():'';
+ var company=$('company')?$('company').value.trim():'';
  var miss=false;document.querySelectorAll('.gn').forEach(function(x,i){if(!x.value.trim()&&(going||i==0))miss=true});
  if(miss){$('err').textContent=going?'Pakilagay ang pangalan ng lahat ng kasama.':'Pakilagay ang pangalan mo.';return}
+ if(going&&!company){$('err').textContent='Pakilagay ang pangalan ng iyong kumpanya (Company).';return}
  $('err').textContent='';
  
  var guests=[];
@@ -538,6 +543,7 @@ $('send').onclick=async function(){
  try {
   var payload={
    name: name,
+   company: company,
    status: going ? 'Attending' : 'Declined',
    seats: going ? +$('gc').value : 0,
    guests: going ? guests : [],
@@ -594,6 +600,14 @@ $('send').onclick=async function(){
    if (gData) {
     if ($('passGuestName')) $('passGuestName').textContent = gData.name;
     if ($('passTicketCode')) $('passTicketCode').textContent = gData.ticketCode;
+    if ($('passCompany')) {
+     if (gData.company) {
+      $('passCompany').style.display = 'block';
+      $('passCompany').innerHTML = '🏢 <strong>Kumpanya / Company:</strong> ' + esc(gData.company);
+     } else {
+      $('passCompany').style.display = 'none';
+     }
+    }
     if ($('passSeats')) $('passSeats').innerHTML = '👥 <strong>Bilang ng Panauhin / Upuan:</strong> ' + gData.seats;
     if ($('passTable')) $('passTable').innerHTML = '🧭 <strong>Mesa / Table:</strong> ' + (gData.tableNumber || 'Open Seating');
 
@@ -665,6 +679,7 @@ adminInit();
     <div style="background:#f5f7fa; border:1px solid #d1d5db; border-radius:12px; padding:12px 14px; font-size:12px; margin-bottom:16px; text-align:left; line-height:1.6; color:#1b2447;">
       <div>📅 <strong>Petsa:</strong> Sabado, ika-12 ng Disyembre 2026 &bull; 5:00 PM</div>
       <div>📍 <strong>Lugar:</strong> MHC, Brgy. Caysio, Santa Maria, Bulacan</div>
+      <div id="passCompany" style="display:none;"></div>
       <div id="passSeats">👥 <strong>Bilang ng Panauhin / Upuan:</strong> 1</div>
       <div id="passTable">🧭 <strong>Mesa / Table:</strong> Open Seating</div>
       <div>🎭 <strong>Kasuotan:</strong> Makulay na Festival Attire / Filipiniana / Barong</div>

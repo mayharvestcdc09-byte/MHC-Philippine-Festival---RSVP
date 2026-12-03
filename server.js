@@ -265,6 +265,7 @@ const server = http.createServer(async (req, res) => {
           id: generateGuestId(),
           ticketCode: generateTicketCode(),
           name: mainName || 'MHC Employee',
+          company: String(body.company || '').trim(),
           guestList: guestDetails,
           department: String(body.department || '').trim(),
           contact: String(body.contact || '').trim(),
@@ -299,7 +300,7 @@ const server = http.createServer(async (req, res) => {
         ticketCode: savedGuest.ticketCode,
         ipAddress: getClientIp(req),
         userAgent: getUserAgent(req),
-        details: `status=${savedGuest.status}, seats=${savedGuest.seats}`
+        details: `status=${savedGuest.status}, seats=${savedGuest.seats}${savedGuest.company ? `, company=${savedGuest.company}` : ''}`
       });
 
       return sendJson(res, 201, {
@@ -384,7 +385,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       const changedDetails = Object.keys(body || {})
-        .filter(k => ['name', 'guestList', 'department', 'contact', 'status', 'seats', 'wishes', 'tableNumber', 'checkedIn'].includes(k))
+        .filter(k => ['name', 'company', 'guestList', 'department', 'contact', 'status', 'seats', 'wishes', 'tableNumber', 'checkedIn'].includes(k))
         .map(k => `${k}=${body[k]}`)
         .join(', ');
 
@@ -568,10 +569,11 @@ const server = http.createServer(async (req, res) => {
     try {
       const guests = await db.getAllGuests();
 
-      const headers = ['Ticket Code', 'Pangalan', 'Status', 'Bilang ng Upuan / Tao', 'Nakasamang Bisita', 'Mesa / Table #', 'Checked-in', 'Oras ng Check-in', 'Mensahe', 'Petsa ng RSVP'];
+      const headers = ['Ticket Code', 'Pangalan', 'Kumpanya / Company', 'Status', 'Bilang ng Upuan / Tao', 'Nakasamang Bisita', 'Mesa / Table #', 'Checked-in', 'Oras ng Check-in', 'Mensahe', 'Petsa ng RSVP'];
       const rows = guests.map(g => [
         `"${g.ticketCode || ''}"`,
         `"${(g.name || '').replace(/"/g, '""')}"`,
+        `"${(g.company || '').replace(/"/g, '""')}"`,
         `"${g.status || ''}"`,
         g.seats || 0,
         `"${(g.guestList || '').replace(/"/g, '""')}"`,

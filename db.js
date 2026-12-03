@@ -107,6 +107,7 @@ function rowToGuest(row) {
     id: row.id,
     ticketCode: row.ticket_code,
     name: row.name,
+    company: row.company || '',
     guestList: row.guest_list || '',
     department: row.department || '',
     contact: row.contact || '',
@@ -146,6 +147,7 @@ async function connectPostgresOnce(connectionString) {
         id TEXT PRIMARY KEY,
         ticket_code TEXT UNIQUE NOT NULL,
         name TEXT NOT NULL,
+        company TEXT NOT NULL DEFAULT '',
         guest_list TEXT NOT NULL DEFAULT '',
         department TEXT NOT NULL DEFAULT '',
         contact TEXT NOT NULL DEFAULT '',
@@ -160,10 +162,15 @@ async function connectPostgresOnce(connectionString) {
       );
     `);
 
-    // Backward-compatible schema upgrade: add soft-delete column if table already existed
+    // Backward-compatible schema upgrade: add soft-delete and company columns if table already existed
     await nextPool.query(`
       ALTER TABLE rsvp_guests
       ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ NULL;
+    `);
+
+    await nextPool.query(`
+      ALTER TABLE rsvp_guests
+      ADD COLUMN IF NOT EXISTS company TEXT NOT NULL DEFAULT '';
     `);
 
     await nextPool.query(`
@@ -209,13 +216,14 @@ async function connectPostgresOnce(connectionString) {
         for (const g of local.guests) {
           await nextPool.query(
             `INSERT INTO rsvp_guests
-              (id, ticket_code, name, guest_list, department, contact, status, seats, wishes, table_number, checked_in, checked_in_at, created_at, deleted_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+              (id, ticket_code, name, company, guest_list, department, contact, status, seats, wishes, table_number, checked_in, checked_in_at, created_at, deleted_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
              ON CONFLICT (id) DO NOTHING`,
             [
               g.id,
               g.ticketCode,
               g.name || 'MHC Employee',
+              g.company || '',
               g.guestList || '',
               g.department || '',
               g.contact || '',
@@ -382,13 +390,14 @@ async function createGuest(guest) {
   if (storageMode === 'postgres' && pool) {
     const res = await queryWithRetry(
       `INSERT INTO rsvp_guests
-        (id, ticket_code, name, guest_list, department, contact, status, seats, wishes, table_number, checked_in, checked_in_at, created_at, deleted_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NULL)
+        (id, ticket_code, name, company, guest_list, department, contact, status, seats, wishes, table_number, checked_in, checked_in_at, created_at, deleted_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NULL)
        RETURNING *`,
       [
         guest.id,
         guest.ticketCode,
         guest.name,
+        guest.company || '',
         guest.guestList || '',
         guest.department || '',
         guest.contact || '',
@@ -405,7 +414,7 @@ async function createGuest(guest) {
   }
 
   const data = loadJsonFallback();
-  const saved = { ...guest, deletedAt: null };
+  const saved = { ...guest, company: guest.company || '', deletedAt: null };
   data.guests.unshift(saved);
   saveJsonFallback(data);
   return saved;
@@ -438,6 +447,7 @@ async function findGuestByQuery(query) {
 async function updateGuest(id, updates) {
   const allowedMap = {
     name: 'name',
+    company: 'company',
     guestList: 'guest_list',
     department: 'department',
     contact: 'contact',

@@ -513,7 +513,7 @@
       <div class="card-head">
         <h2>Talaan ng mga Empleyado at Bisita (<span id="countBadge">0</span>)</h2>
         <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
-          <input type="text" class="search-input" id="searchBox" placeholder="🔍 Hanapin ang pangalan o code..." oninput="renderTable()">
+          <input type="text" class="search-input" id="searchBox" placeholder="🔍 Hanapin ang pangalan, company, o code..." oninput="renderTable()">
           <button class="btn sm blue" onclick="clearTableFilter()">Ipakita Lahat</button>
           <button class="btn sm" id="btnToggleDeleteMode" style="background:#475569; box-shadow:none;" onclick="toggleDeleteMode()">🔒 Delete Locked</button>
         </div>
@@ -525,6 +525,7 @@
             <tr>
               <th>Ticket Code</th>
               <th>Pangalan</th>
+              <th>Kumpanya / Company</th>
               <th>Kasamang Bisita</th>
               <th>Status</th>
               <th>Bilang (Seats)</th>
@@ -773,6 +774,7 @@ function renderSeatingMap() {
           ${unassignedGuests.map(g => `
             <div style="background:#fff8e8; padding:10px; border-radius:8px; border:1px solid var(--border);">
               <div style="font-weight:800; font-size:14px;">${escapeHtml(g.name)}</div>
+              ${g.company ? `<div style="font-size:11.5px; color:var(--blue); font-weight:700;">🏢 ${escapeHtml(g.company)}</div>` : ''}
               <div style="font-size:12px; color:var(--sub);">${g.seats} tao &bull; Code: <strong>${escapeHtml(g.ticketCode)}</strong></div>
               <div style="margin-top:6px;">
                 <select class="table-select" style="width:100%" onchange="updateTable('${g.id}', this.value)">
@@ -924,6 +926,7 @@ function renderTable() {
 
   let filtered = allGuests.filter(g => 
     (g.name || '').toLowerCase().includes(q) ||
+    (g.company || '').toLowerCase().includes(q) ||
     (g.ticketCode || '').toLowerCase().includes(q) ||
     (g.guestList || '').toLowerCase().includes(q)
   );
@@ -939,7 +942,7 @@ function renderTable() {
   }
 
   if (!filtered.length) {
-    tbody.innerHTML = '<tr><td colspan="9" style="text-align:center; padding:30px; color:var(--sub)">Walang natagpuang talaan na tumutugma sa filter o search.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="10" style="text-align:center; padding:30px; color:var(--sub)">Walang natagpuang talaan na tumutugma sa filter o search.</td></tr>';
     return;
   }
 
@@ -964,6 +967,7 @@ function renderTable() {
     return `<tr>
       <td><strong style="font-family:monospace; color:var(--blue); font-size:14px">${escapeHtml(g.ticketCode)}</strong></td>
       <td><strong>${escapeHtml(g.name)}</strong></td>
+      <td>${escapeHtml(g.company || '—')}</td>
       <td><small style="color:var(--sub)">${escapeHtml(g.guestList || '—')}</small></td>
       <td><span class="badge ${yes?'yes':'no'}">${yes ? 'Dadalo' : 'Hindi'}</span></td>
       <td><strong style="font-size:15px;">${g.seats}</strong></td>
@@ -1107,7 +1111,7 @@ function renderTrashTable() {
   tbody.innerHTML = trashedGuests.map(g => `
     <tr>
       <td><strong style="font-family:monospace; color:var(--sub)">${escapeHtml(g.ticketCode)}</strong></td>
-      <td><strong>${escapeHtml(g.name)}</strong><br><small style="color:var(--sub)">${escapeHtml(g.guestList || '')}</small></td>
+      <td><strong>${escapeHtml(g.name)}</strong>${g.company ? `<br><small style="color:var(--blue); font-weight:700;">🏢 ${escapeHtml(g.company)}</small>` : ''}<br><small style="color:var(--sub)">${escapeHtml(g.guestList || '')}</small></td>
       <td>${g.status === 'Attending' ? 'Dadalo' : 'Hindi'} &bull; ${g.seats} seat(s)</td>
       <td><small>${g.deletedAt ? new Date(g.deletedAt).toLocaleString('en-PH') : '—'}</small></td>
       <td style="display:flex; gap:6px; flex-wrap:wrap;">

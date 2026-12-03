@@ -211,10 +211,10 @@ async function verifyTicket(code) {
       const g = data.guest;
       if (data.alreadyCheckedIn) {
         box.className = 'result warn';
-        box.innerHTML = `⚠️ <strong>NAKA-CHECK IN NA:</strong><br><strong style="font-size:18px;">${escapeHtml(g.name)}</strong><br><small>${data.message}</small><br><strong>Mesa:</strong> <span style="font-size:16px; font-weight:900;">${escapeHtml(g.tableNumber || 'Open Seating')}</span> &bull; ${g.seats} tao`;
+        box.innerHTML = `⚠️ <strong>NAKA-CHECK IN NA:</strong><br><strong style="font-size:18px;">${escapeHtml(g.name)}</strong>${g.company ? `<br><small style="color:#0a1f55; font-weight:700;">🏢 <strong>Kumpanya:</strong> ${escapeHtml(g.company)}</small>` : ''}<br><small>${data.message}</small><br><strong>Mesa:</strong> <span style="font-size:16px; font-weight:900;">${escapeHtml(g.tableNumber || 'Open Seating')}</span> &bull; ${g.seats} tao`;
       } else {
         box.className = 'result ok';
-        box.innerHTML = `🎉 <strong>MALIGAYANG PAGDATING SA PASKUHAN!</strong><br><strong style="font-size:22px; color:#14532d">${escapeHtml(g.name)}</strong><br><strong>Bilang ng Tao:</strong> ${g.seats} seats &bull; <strong>Nakatakdang Mesa:</strong> <span style="font-size:18px; color:#14532d; font-weight:900;">${escapeHtml(g.tableNumber || 'Open Seating')}</span><br><small style="color:#15803d">${escapeHtml(g.guestList || '')}</small>`;
+        box.innerHTML = `🎉 <strong>MALIGAYANG PAGDATING SA PASKUHAN!</strong><br><strong style="font-size:22px; color:#14532d">${escapeHtml(g.name)}</strong>${g.company ? `<br><small style="color:#14532d; font-weight:700;">🏢 <strong>Kumpanya:</strong> ${escapeHtml(g.company)}</small>` : ''}<br><strong>Bilang ng Tao:</strong> ${g.seats} seats &bull; <strong>Nakatakdang Mesa:</strong> <span style="font-size:18px; color:#14532d; font-weight:900;">${escapeHtml(g.tableNumber || 'Open Seating')}</span><br><small style="color:#15803d">${escapeHtml(g.guestList || '')}</small>`;
       }
     } else {
       box.className = 'result fail';
