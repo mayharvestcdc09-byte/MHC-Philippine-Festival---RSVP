@@ -3,7 +3,9 @@ const path = require('path');
 const { Pool } = require('pg');
 
 const DATA_DIR = path.join(__dirname, 'data');
-const DATA_FILE = path.join(DATA_DIR, 'rsvp-data.json');
+const DATA_FILE = process.env.RSVP_DATA_FILE
+  ? path.resolve(process.env.RSVP_DATA_FILE)
+  : path.join(DATA_DIR, 'rsvp-data.json');
 
 const DEFAULT_EVENT = {
   title: 'May Harvest Corporation Christmas Party 2026',
@@ -23,8 +25,9 @@ let initError = null;
 let initPromise = null;
 
 function ensureDataDir() {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+  const dir = path.dirname(DATA_FILE);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
   }
 }
 
@@ -33,6 +36,12 @@ function getEventConfig() {
     ...DEFAULT_EVENT,
     adminPin: process.env.ADMIN_PIN || DEFAULT_EVENT.adminPin
   };
+}
+
+function getPublicEventConfig() {
+  const cfg = getEventConfig();
+  delete cfg.adminPin;
+  return cfg;
 }
 
 function normalizeConnectionString(rawUrl) {
@@ -57,6 +66,7 @@ function loadJsonFallback() {
       const initial = {
         event: getEventConfig(),
         guests: [],
+        auditLogs: [],
         lastUpdated: new Date().toISOString()
       };
       fs.writeFileSync(DATA_FILE, JSON.stringify(initial, null, 2), 'utf8');
@@ -71,11 +81,12 @@ function loadJsonFallback() {
         adminPin: process.env.ADMIN_PIN || (parsed.event && parsed.event.adminPin) || '2026'
       },
       guests: Array.isArray(parsed.guests) ? parsed.guests : [],
+      auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
       lastUpdated: parsed.lastUpdated || new Date().toISOString()
     };
   } catch (err) {
     console.error('[MHC Festival DB] Error reading JSON fallback:', err.message);
-    return { event: getEventConfig(), guests: [], lastUpdated: new Date().toISOString() };
+    return { event: getEventConfig(), guests: [], auditLogs: [], lastUpdated: new Date().toISOString() };
   }
 }
 
@@ -168,6 +179,25 @@ async function connectPostgresOnce(connectionString) {
     await nextPool.query(`
       CREATE INDEX IF NOT EXISTS idx_rsvp_guests_deleted_at
       ON rsvp_guests (deleted_at);
+    `);
+
+    await nextPool.query(`
+      CREATE TABLE IF NOT EXISTS rsvp_audit_logs (
+        id TEXT PRIMARY KEY,
+        action TEXT NOT NULL,
+        guest_id TEXT NOT NULL DEFAULT '',
+        guest_name TEXT NOT NULL DEFAULT '',
+        ticket_code TEXT NOT NULL DEFAULT '',
+        ip_address TEXT NOT NULL DEFAULT '',
+        user_agent TEXT NOT NULL DEFAULT '',
+        details TEXT NOT NULL DEFAULT '',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+
+    await nextPool.query(`
+      CREATE INDEX IF NOT EXISTS idx_rsvp_audit_logs_created_at
+      ON rsvp_audit_logs (created_at DESC);
     `);
 
     // Auto-migrate any existing guests from local JSON if the DB table is currently empty
@@ -287,6 +317,41 @@ function getStorageStatus() {
   };
 }
 
+function isTransientPgError(err) {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || '').toLowerCase();
+  const transientCodes = ['ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'EPIPE', '57P01', '57P02', '57P03', '08006', '08003', '08000'];
+  if (transientCodes.includes(code)) return true;
+  return (
+    msg.includes('connection terminated') ||
+    msg.includes('client has encountered a connection error') ||
+    msg.includes('econnreset') ||
+    msg.includes('etimedout') ||
+    msg.includes('connection ended unexpectedly')
+  );
+}
+
+async function queryWithRetry(sql, params = []) {
+  await ensurePersistentConnection();
+  if (storageMode !== 'postgres' || !pool) {
+    return null;
+  }
+  try {
+    return await pool.query(sql, params);
+  } catch (err) {
+    if (!isTransientPgError(err)) {
+      throw err;
+    }
+    console.warn('[MHC Festival DB] Transient PostgreSQL error, reconnecting and retrying once:', err.message);
+    try { await pool.end(); } catch (_) {}
+    pool = null;
+    storageMode = 'json-fallback';
+    await ensurePersistentConnection();
+    return await pool.query(sql, params);
+  }
+}
+
 async function getAllGuests(options = {}) {
   const includeDeleted = Boolean(options.includeDeleted);
   const onlyDeleted = Boolean(options.onlyDeleted);
@@ -301,7 +366,7 @@ async function getAllGuests(options = {}) {
       whereClause = '';
     }
     const orderCol = onlyDeleted ? 'deleted_at DESC' : 'created_at DESC';
-    const res = await pool.query(`SELECT * FROM rsvp_guests ${whereClause} ORDER BY ${orderCol}`);
+    const res = await queryWithRetry(`SELECT * FROM rsvp_guests ${whereClause} ORDER BY ${orderCol}`);
     return res.rows.map(rowToGuest);
   }
 
@@ -315,7 +380,7 @@ async function createGuest(guest) {
   await ensurePersistentConnection();
 
   if (storageMode === 'postgres' && pool) {
-    const res = await pool.query(
+    const res = await queryWithRetry(
       `INSERT INTO rsvp_guests
         (id, ticket_code, name, guest_list, department, contact, status, seats, wishes, table_number, checked_in, checked_in_at, created_at, deleted_at)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NULL)
@@ -353,7 +418,7 @@ async function findGuestByQuery(query) {
   await ensurePersistentConnection();
 
   if (storageMode === 'postgres' && pool) {
-    const res = await pool.query(
+    const res = await queryWithRetry(
       'SELECT * FROM rsvp_guests WHERE deleted_at IS NULL AND (UPPER(ticket_code) = $1 OR UPPER(id) = $1) LIMIT 1',
       [upper]
     );
@@ -404,12 +469,12 @@ async function updateGuest(id, updates) {
     }
 
     if (setClauses.length === 0) {
-      const existing = await pool.query('SELECT * FROM rsvp_guests WHERE id = $1 AND deleted_at IS NULL LIMIT 1', [id]);
+      const existing = await queryWithRetry('SELECT * FROM rsvp_guests WHERE id = $1 AND deleted_at IS NULL LIMIT 1', [id]);
       return existing.rows[0] ? rowToGuest(existing.rows[0]) : null;
     }
 
     values.push(id);
-    const res = await pool.query(
+    const res = await queryWithRetry(
       `UPDATE rsvp_guests SET ${setClauses.join(', ')} WHERE id = $${idx} AND deleted_at IS NULL RETURNING *`,
       values
     );
@@ -441,10 +506,14 @@ async function deleteGuest(id, options = {}) {
 
   if (storageMode === 'postgres' && pool) {
     if (permanent) {
-      const res = await pool.query('DELETE FROM rsvp_guests WHERE id = $1 RETURNING id', [id]);
-      return { deleted: res.rowCount > 0, permanent: true };
+      const res = await queryWithRetry('DELETE FROM rsvp_guests WHERE id = $1 RETURNING *', [id]);
+      return {
+        deleted: res.rowCount > 0,
+        permanent: true,
+        guest: res.rows[0] ? rowToGuest(res.rows[0]) : null
+      };
     }
-    const res = await pool.query(
+    const res = await queryWithRetry(
       'UPDATE rsvp_guests SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL RETURNING *',
       [id]
     );
@@ -456,9 +525,10 @@ async function deleteGuest(id, options = {}) {
   if (idx === -1) return { deleted: false, permanent };
 
   if (permanent) {
+    const removed = data.guests[idx];
     data.guests.splice(idx, 1);
     saveJsonFallback(data);
-    return { deleted: true, permanent: true };
+    return { deleted: true, permanent: true, guest: removed };
   }
 
   if (data.guests[idx].deletedAt) {
@@ -473,7 +543,7 @@ async function restoreGuest(id) {
   await ensurePersistentConnection();
 
   if (storageMode === 'postgres' && pool) {
-    const res = await pool.query(
+    const res = await queryWithRetry(
       'UPDATE rsvp_guests SET deleted_at = NULL WHERE id = $1 AND deleted_at IS NOT NULL RETURNING *',
       [id]
     );
@@ -488,6 +558,113 @@ async function restoreGuest(id) {
   return data.guests[idx];
 }
 
+async function restoreAllGuests() {
+  await ensurePersistentConnection();
+
+  if (storageMode === 'postgres' && pool) {
+    const res = await queryWithRetry(
+      'UPDATE rsvp_guests SET deleted_at = NULL WHERE deleted_at IS NOT NULL RETURNING *'
+    );
+    return {
+      restoredCount: res.rowCount,
+      guests: res.rows.map(rowToGuest)
+    };
+  }
+
+  const data = loadJsonFallback();
+  const restored = [];
+  for (const g of data.guests) {
+    if (g.deletedAt) {
+      g.deletedAt = null;
+      restored.push(g);
+    }
+  }
+  if (restored.length > 0) {
+    saveJsonFallback(data);
+  }
+  return {
+    restoredCount: restored.length,
+    guests: restored
+  };
+}
+
+async function recordAuditLog({ action, guestId = '', guestName = '', ticketCode = '', ipAddress = '', userAgent = '', details = '' }) {
+  try {
+    const id = 'log_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+    const createdAt = new Date().toISOString();
+    await ensurePersistentConnection();
+
+    if (storageMode === 'postgres' && pool) {
+      await queryWithRetry(
+        `INSERT INTO rsvp_audit_logs
+          (id, action, guest_id, guest_name, ticket_code, ip_address, user_agent, details, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+        [
+          id,
+          String(action || ''),
+          String(guestId || ''),
+          String(guestName || ''),
+          String(ticketCode || ''),
+          String(ipAddress || ''),
+          String(userAgent || ''),
+          String(details || ''),
+          createdAt
+        ]
+      );
+      return;
+    }
+
+    const data = loadJsonFallback();
+    if (!Array.isArray(data.auditLogs)) data.auditLogs = [];
+    data.auditLogs.unshift({
+      id,
+      action: String(action || ''),
+      guestId: String(guestId || ''),
+      guestName: String(guestName || ''),
+      ticketCode: String(ticketCode || ''),
+      ipAddress: String(ipAddress || ''),
+      userAgent: String(userAgent || ''),
+      details: String(details || ''),
+      createdAt
+    });
+    if (data.auditLogs.length > 500) {
+      data.auditLogs = data.auditLogs.slice(0, 500);
+    }
+    saveJsonFallback(data);
+  } catch (err) {
+    console.error('[MHC Festival DB] Audit log error:', err.message);
+  }
+}
+
+async function getAuditLogs(limit = 100) {
+  const safeLimit = Math.max(1, Math.min(500, parseInt(limit, 10) || 100));
+  await ensurePersistentConnection();
+
+  if (storageMode === 'postgres' && pool) {
+    const res = await queryWithRetry(
+      `SELECT id, action, guest_id, guest_name, ticket_code, ip_address, user_agent, details, created_at
+       FROM rsvp_audit_logs
+       ORDER BY created_at DESC
+       LIMIT $1`,
+      [safeLimit]
+    );
+    return res.rows.map(row => ({
+      id: row.id,
+      action: row.action,
+      guestId: row.guest_id || '',
+      guestName: row.guest_name || '',
+      ticketCode: row.ticket_code || '',
+      ipAddress: row.ip_address || '',
+      userAgent: row.user_agent || '',
+      details: row.details || '',
+      createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString()
+    }));
+  }
+
+  const data = loadJsonFallback();
+  return (Array.isArray(data.auditLogs) ? data.auditLogs : []).slice(0, safeLimit);
+}
+
 async function closeDb() {
   if (pool) {
     try { await pool.end(); } catch (_) {}
@@ -499,11 +676,15 @@ module.exports = {
   initDb,
   closeDb,
   getEventConfig,
+  getPublicEventConfig,
   getStorageStatus,
   getAllGuests,
   createGuest,
   findGuestByQuery,
   updateGuest,
   deleteGuest,
-  restoreGuest
+  restoreGuest,
+  restoreAllGuests,
+  recordAuditLog,
+  getAuditLogs
 };

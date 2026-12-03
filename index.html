@@ -487,15 +487,6 @@ body {
 <div class="foot fade">
   <h2>Magkita-kita tayo sa Fiesta!</h2>
   <p>Mula sa inyong May Harvest Corporation family ❤️</p>
-
-  <!-- Discrete Coordinator Access (Low-opacity, tiny) -->
-  <div style="margin-top:20px; padding-top:12px; border-top:1px dashed rgba(206,17,38,0.15); text-align:center; opacity:0.4; transition:opacity 0.2s ease;" onmouseover="this.style.opacity='1'" onmouseout="this.style.opacity='0.4'">
-    <span style="font-size:11px; color:#5b6385; letter-spacing:0.5px;">
-      🔒 <a href="/admin" style="color:#0a1f55; text-decoration:none; font-weight:700;">Organizer Portal</a> &bull; 
-      📥 <a href="/api/export" style="color:#0a1f55; text-decoration:none; font-weight:700;">Download Guest List (CSV)</a> &bull; 
-      📷 <a href="/scanner" style="color:#0a1f55; text-decoration:none; font-weight:700;">QR Scanner</a>
-    </span>
-  </div>
 </div>
 </div>
 </div>
@@ -507,6 +498,7 @@ var $=function(i){return document.getElementById(i)};
 var sp=$('splash');
 var openBtn=$('splashOpenBtn');
 function openInvitation(){
+  fetch('/healthz').catch(function(){});
   if(sp){
     sp.classList.add('hide');
     document.querySelectorAll('.fade').forEach(function(e,i){setTimeout(function(){e.classList.add('in')},150*i)});
@@ -552,16 +544,43 @@ $('send').onclick=async function(){
    message: $('msg').value.trim()
   };
 
-  var res = await fetch('/api/rsvp', {
+  var res, data;
+  var reqOpts = {
    method: 'POST',
    headers: { 'Content-Type': 'application/json' },
    body: JSON.stringify(payload)
-  });
-  var data = await res.json();
+  };
+  var retryDelays = [3000, 6000, 10000];
+  var lastNetErr = null;
+
+  for (var attempt = 0; attempt <= retryDelays.length; attempt++) {
+   try {
+    if (attempt > 0) {
+     sendBtn.textContent = 'Gumigising ang server, sinusubukan muli (' + (attempt + 1) + '/4)...';
+     await new Promise(function(r){ setTimeout(r, retryDelays[attempt - 1]); });
+    }
+    res = await fetch('/api/rsvp', reqOpts);
+    if (res.status >= 500 && attempt < retryDelays.length) {
+     lastNetErr = new Error('Server busy (' + res.status + ')');
+     continue;
+    }
+    lastNetErr = null;
+    break;
+   } catch (netErr) {
+    lastNetErr = netErr;
+    if (attempt >= retryDelays.length) throw netErr;
+   }
+  }
+  if (lastNetErr && !res) throw lastNetErr;
+  data = await res.json();
 
   if (!res.ok || !data.success) {
    throw new Error(data.error || 'Hindi maitala ang sagot.');
   }
+
+  try {
+   if (data.guest) localStorage.setItem('mhc_last_rsvp_pass', JSON.stringify(data.guest));
+  } catch (_) {}
 
   $('formBox').style.display='none';
   $('done').style.display='block';

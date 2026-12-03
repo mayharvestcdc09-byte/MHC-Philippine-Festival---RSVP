@@ -8,6 +8,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const url = require('url');
+const crypto = require('crypto');
 const db = require('./db');
 
 const PORT = process.env.PORT || 3001;
@@ -36,12 +37,66 @@ function sendJson(res, statusCode, data) {
   res.end(JSON.stringify(data));
 }
 
+const LOGIN_ATTEMPTS = new Map();
+const LOGIN_MAX_FAILS = 10;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+
+function getClientIp(req) {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return forwarded.split(',')[0].trim();
+  }
+  if (Array.isArray(forwarded) && forwarded.length > 0) {
+    return String(forwarded[0]).trim();
+  }
+  return (req.socket && req.socket.remoteAddress) ? String(req.socket.remoteAddress) : '';
+}
+
+function getUserAgent(req) {
+  return String(req.headers['user-agent'] || '').slice(0, 200);
+}
+
+function timingSafeEqualStr(a, b) {
+  const strA = String(a || '');
+  const strB = String(b || '');
+  if (!strA || !strB) return false;
+  const bufA = Buffer.from(strA, 'utf8');
+  const bufB = Buffer.from(strB, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function isLoginRateLimited(ip) {
+  const now = Date.now();
+  const rec = LOGIN_ATTEMPTS.get(ip);
+  if (!rec) return false;
+  if (now - rec.firstFailAt > LOGIN_WINDOW_MS) {
+    LOGIN_ATTEMPTS.delete(ip);
+    return false;
+  }
+  return rec.count >= LOGIN_MAX_FAILS;
+}
+
+function recordLoginFailure(ip) {
+  const now = Date.now();
+  const rec = LOGIN_ATTEMPTS.get(ip);
+  if (!rec || (now - rec.firstFailAt > LOGIN_WINDOW_MS)) {
+    LOGIN_ATTEMPTS.set(ip, { count: 1, firstFailAt: now });
+    return;
+  }
+  rec.count += 1;
+}
+
+function clearLoginFailures(ip) {
+  LOGIN_ATTEMPTS.delete(ip);
+}
+
 function isAuthorizedAdmin(req, parsedUrl) {
   const event = db.getEventConfig();
   const validPin = String(event.adminPin || '2026').trim();
   const headerPin = String(req.headers['x-admin-pin'] || '').trim();
   const queryPin = String((parsedUrl && parsedUrl.query && parsedUrl.query.pin) || '').trim();
-  return headerPin === validPin || queryPin === validPin;
+  return timingSafeEqualStr(headerPin, validPin) || timingSafeEqualStr(queryPin, validPin);
 }
 
 function parseBody(req) {
@@ -111,26 +166,47 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // API: Admin PIN Verification
+  // API: Admin PIN Verification (with rate limit + timing-safe comparison)
   if (pathname === '/api/admin/verify' && req.method === 'POST') {
+    const ip = getClientIp(req);
+    const userAgent = getUserAgent(req);
+    if (isLoginRateLimited(ip)) {
+      return sendJson(res, 429, {
+        success: false,
+        valid: false,
+        error: 'Masyadong maraming maling pagtatangka. Maghintay ng 15 minuto bago sumubok muli.'
+      });
+    }
     try {
       const body = await parseBody(req);
       const event = db.getEventConfig();
-      const validPin = event.adminPin || '2026';
-      if (String(body.pin).trim() === String(validPin).trim()) {
+      const validPin = String(event.adminPin || '2026').trim();
+      const inputPin = String(body.pin || '').trim();
+      if (timingSafeEqualStr(inputPin, validPin)) {
+        clearLoginFailures(ip);
         return sendJson(res, 200, { success: true, valid: true });
       }
+      recordLoginFailure(ip);
+      await db.recordAuditLog({
+        action: 'ADMIN_LOGIN_FAIL',
+        ipAddress: ip,
+        userAgent,
+        details: 'Maling Admin PIN attempt'
+      });
       return sendJson(res, 401, { success: false, valid: false, error: 'Maling Admin PIN.' });
     } catch (e) {
       return sendJson(res, 400, { error: e.message });
     }
   }
 
-  // API: Get Guest Manifest & Stats
+  // API: Get Guest Manifest & Stats (Admin PIN protected, never exposes adminPin)
   if (pathname === '/api/guests' && req.method === 'GET') {
+    if (!isAuthorizedAdmin(req, parsedUrl)) {
+      return sendJson(res, 401, { success: false, error: 'Kailangan ng valid Admin PIN.' });
+    }
     try {
       const guests = await db.getAllGuests();
-      const event = db.getEventConfig();
+      const event = db.getPublicEventConfig();
       const attendingGuests = guests.filter(g => g.status === 'Attending');
       const declinedGuests = guests.filter(g => g.status === 'Declined');
       const checkedInGuests = guests.filter(g => g.checkedIn);
@@ -216,6 +292,16 @@ const server = http.createServer(async (req, res) => {
         throw lastErr || new Error('Hindi naisave ang RSVP.');
       }
 
+      await db.recordAuditLog({
+        action: 'RSVP_CREATE',
+        guestId: savedGuest.id,
+        guestName: savedGuest.name,
+        ticketCode: savedGuest.ticketCode,
+        ipAddress: getClientIp(req),
+        userAgent: getUserAgent(req),
+        details: `status=${savedGuest.status}, seats=${savedGuest.seats}`
+      });
+
       return sendJson(res, 201, {
         success: true,
         message: isDeclined ? 'Naitala ang iyong sagot.' : 'Maligayang pagdating sa MHC Philippine Festival!',
@@ -261,6 +347,16 @@ const server = http.createServer(async (req, res) => {
         checkedInAt: new Date().toISOString()
       });
 
+      await db.recordAuditLog({
+        action: 'CHECK_IN',
+        guestId: guest.id,
+        guestName: guest.name,
+        ticketCode: guest.ticketCode,
+        ipAddress: getClientIp(req),
+        userAgent: getUserAgent(req),
+        details: `table=${guest.tableNumber || 'Open Seating'}`
+      });
+
       return sendJson(res, 200, {
         success: true,
         alreadyCheckedIn: false,
@@ -273,8 +369,11 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // API: Update Guest (Table Assignment, Status, Check-in)
+  // API: Update Guest (Admin PIN protected - Table Assignment, Status, Check-in)
   if (pathname.startsWith('/api/guests/') && req.method === 'PUT') {
+    if (!isAuthorizedAdmin(req, parsedUrl)) {
+      return sendJson(res, 401, { success: false, error: 'Kailangan ng valid Admin PIN para mag-update ng bisita.' });
+    }
     try {
       const id = decodeURIComponent(pathname.replace('/api/guests/', ''));
       const body = await parseBody(req);
@@ -283,6 +382,21 @@ const server = http.createServer(async (req, res) => {
       if (!updated) {
         return sendJson(res, 404, { error: 'Hindi natagpuan ang bisita.' });
       }
+
+      const changedDetails = Object.keys(body || {})
+        .filter(k => ['name', 'guestList', 'department', 'contact', 'status', 'seats', 'wishes', 'tableNumber', 'checkedIn'].includes(k))
+        .map(k => `${k}=${body[k]}`)
+        .join(', ');
+
+      await db.recordAuditLog({
+        action: 'GUEST_UPDATE',
+        guestId: updated.id,
+        guestName: updated.name,
+        ticketCode: updated.ticketCode,
+        ipAddress: getClientIp(req),
+        userAgent: getUserAgent(req),
+        details: changedDetails || 'Updated guest record'
+      });
 
       return sendJson(res, 200, { success: true, guest: updated });
     } catch (e) {
@@ -309,6 +423,30 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  // API: Restore ALL Soft-Deleted Guests from Trash (Admin PIN protected)
+  if (pathname === '/api/guests/restore-all' && req.method === 'POST') {
+    if (!isAuthorizedAdmin(req, parsedUrl)) {
+      return sendJson(res, 401, { success: false, error: 'Kailangan ng valid Admin PIN para ibalik lahat.' });
+    }
+    try {
+      const result = await db.restoreAllGuests();
+      await db.recordAuditLog({
+        action: 'RESTORE_ALL',
+        ipAddress: getClientIp(req),
+        userAgent: getUserAgent(req),
+        details: `restoredCount=${result.restoredCount}`
+      });
+      return sendJson(res, 200, {
+        success: true,
+        restoredCount: result.restoredCount,
+        guests: result.guests
+      });
+    } catch (e) {
+      console.error('[MHC Festival] Restore All Error:', e.message);
+      return sendJson(res, 500, { success: false, error: e.message });
+    }
+  }
+
   // API: Restore Soft-Deleted Guest from Trash (Admin PIN protected)
   if (pathname.startsWith('/api/guests/') && pathname.endsWith('/restore') && req.method === 'POST') {
     if (!isAuthorizedAdmin(req, parsedUrl)) {
@@ -322,6 +460,16 @@ const server = http.createServer(async (req, res) => {
       if (!restored) {
         return sendJson(res, 404, { success: false, error: 'Hindi natagpuan ang bisita sa Trash.' });
       }
+
+      await db.recordAuditLog({
+        action: 'RESTORE',
+        guestId: restored.id,
+        guestName: restored.name,
+        ticketCode: restored.ticketCode,
+        ipAddress: getClientIp(req),
+        userAgent: getUserAgent(req),
+        details: 'Restored from Trash'
+      });
 
       return sendJson(res, 200, { success: true, guest: restored });
     } catch (e) {
@@ -343,6 +491,17 @@ const server = http.createServer(async (req, res) => {
       if (!result || !result.deleted) {
         return sendJson(res, 404, { error: 'Hindi natagpuan ang bisita.' });
       }
+
+      const targetGuest = result.guest || {};
+      await db.recordAuditLog({
+        action: result.permanent ? 'PERMANENT_DELETE' : 'SOFT_DELETE',
+        guestId: targetGuest.id || id,
+        guestName: targetGuest.name || '',
+        ticketCode: targetGuest.ticketCode || '',
+        ipAddress: getClientIp(req),
+        userAgent: getUserAgent(req),
+        details: result.permanent ? 'Permanently deleted from database' : 'Moved to Trash'
+      });
 
       return sendJson(res, 200, {
         success: true,
@@ -368,7 +527,7 @@ const server = http.createServer(async (req, res) => {
       const payload = {
         exportedAt: new Date().toISOString(),
         storage: db.getStorageStatus(),
-        event: { ...db.getEventConfig(), adminPin: undefined },
+        event: db.getPublicEventConfig(),
         activeCount: activeGuests.length,
         deletedCount: deletedGuests.length,
         activeGuests,
@@ -387,8 +546,25 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // API: Export CSV Masterlist (Excel BOM compatible)
+  // API: Get Recent Audit Logs (Admin PIN protected)
+  if (pathname === '/api/audit-logs' && req.method === 'GET') {
+    if (!isAuthorizedAdmin(req, parsedUrl)) {
+      return sendJson(res, 401, { success: false, error: 'Kailangan ng valid Admin PIN.' });
+    }
+    try {
+      const logs = await db.getAuditLogs(100);
+      return sendJson(res, 200, { success: true, logs });
+    } catch (e) {
+      console.error('[MHC Festival] Audit Logs Error:', e.message);
+      return sendJson(res, 500, { success: false, error: e.message });
+    }
+  }
+
+  // API: Export CSV Masterlist (Admin PIN protected, Excel BOM compatible)
   if (pathname === '/api/export' && req.method === 'GET') {
+    if (!isAuthorizedAdmin(req, parsedUrl)) {
+      return sendJson(res, 401, { success: false, error: 'Kailangan ng valid Admin PIN para mag-export ng CSV.' });
+    }
     try {
       const guests = await db.getAllGuests();
 

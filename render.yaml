@@ -9,6 +9,6 @@ services:
       - key: PORT
         value: 10000
       - key: ADMIN_PIN
-        value: 2026
+        sync: false
       - key: DATABASE_URL
         sync: false
